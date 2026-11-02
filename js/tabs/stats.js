@@ -7,7 +7,7 @@
  *   FC/PT 섹션: 총매출 + 금일매출 병치
  *   주차 목표 구분선(N주차) 하단: FC/PT/총 목표·남은 매출 (**주차 매출 기준**)
  *
- *   회원권(registrations): total_payment / 1.1 (부가세 제외)
+ *   회원권(registrations): 연결된 문의일 기준, total_payment / 1.1 (부가세 제외)
  *   PT(pt_registrations): contract_amount (그대로)
  *   상품 제외 필터 (localStorage) · 주별 목표(revenue_targets) · 카카오톡 복사
  */
@@ -341,8 +341,8 @@ const StatsTab = (() => {
     const { fromDate, toDate } = computePeriodRange(fcPeriod);
 
     const { data } = await supabase.from('registrations')
-      .select('sales_manager, total_payment, product, inquiry:inquiries(category)')
-      .gte('registered_date', fromDate).lte('registered_date', toDate);
+      .select('sales_manager, total_payment, product, inquiry:inquiries!inner(category, inquiry_date)')
+      .gte('inquiry.inquiry_date', fromDate).lte('inquiry.inquiry_date', toDate);
     const rows = (data||[]).filter(r => !excludedProducts.has(r.product));
     const grouped = {};
     rows.forEach(r => {
@@ -430,7 +430,7 @@ const StatsTab = (() => {
           <div class="stats-today-col">
             <div class="stats-today-label">금일 매출</div>
             <div class="stats-today-value">${fmt(todayTotal)}</div>
-            <div class="stats-today-hint">(금일 등록된 매출)</div>
+            <div class="stats-today-hint">회원권은 문의일, PT는 계약일 기준</div>
           </div>
           <div class="stats-today-col stats-today-col-month">
             <div class="stats-today-label">당월 매출</div>
@@ -524,8 +524,8 @@ const StatsTab = (() => {
   async function fetchRevenue(fromDate, toDate) {
     // v5: 제외 상품 필터는 클라이언트에서 적용 (한글 값 PostgREST in 필터 파싱 이슈 회피)
     const { data: fcData } = await supabase.from('registrations')
-      .select('product, total_payment, inquiry:inquiries(category)')
-      .gte('registered_date', fromDate).lte('registered_date', toDate);
+      .select('product, total_payment, inquiry:inquiries!inner(category, inquiry_date)')
+      .gte('inquiry.inquiry_date', fromDate).lte('inquiry.inquiry_date', toDate);
     const fcFiltered = (fcData || []).filter(r => !excludedProducts.has(r.product));
     const fc = Math.round(fcFiltered.reduce((s, r) => s + (r.total_payment || 0), 0) / 1.1);
     const fcNew = Math.round(fcFiltered
@@ -566,8 +566,8 @@ const StatsTab = (() => {
       const monthStart  = isoDate(new Date(year, month - 1, 1));
       const monthEndISO = isoDate(lastDay);
       const [{ data: fcData, error: fcErr }, { data: ptData, error: ptErr }] = await Promise.all([
-        supabase.from('registrations').select('product, total_payment, registered_date, inquiry:inquiries(category)')
-          .gte('registered_date', monthStart).lte('registered_date', monthEndISO),
+        supabase.from('registrations').select('product, total_payment, inquiry:inquiries!inner(category, inquiry_date)')
+          .gte('inquiry.inquiry_date', monthStart).lte('inquiry.inquiry_date', monthEndISO),
         supabase.from('pt_registrations').select('contract_amount, contract_date, category')
           .gte('contract_date', monthStart).lte('contract_date', monthEndISO),
       ]);
@@ -586,8 +586,9 @@ const StatsTab = (() => {
       const ptNewSum = new Array(ranges.length).fill(0);
       const ptRenewSum = new Array(ranges.length).fill(0);
       (fcData || []).forEach(r => {
-        if (!r.registered_date || excludedProducts.has(r.product)) return;
-        const idx = bucketOf(r.registered_date);
+        const inquiryDate = r.inquiry?.inquiry_date;
+        if (!inquiryDate || excludedProducts.has(r.product)) return;
+        const idx = bucketOf(inquiryDate);
         const amount = r.total_payment || 0;
         fcSum[idx] += amount;
         if (r.inquiry?.category === '신규') fcNewSum[idx] += amount;
