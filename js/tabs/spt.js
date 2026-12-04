@@ -22,6 +22,7 @@
 const SptTab = (() => {
   let allSummaries = [];              // spt_member_summary VIEW
   let activeTrainers = [];            // is_active=true AND role='trainer'
+  let trainersReady = false, trainersRead = null;
   const expandedMembers = new Set();  // 펼쳐진 회원 id 목록 (독립 토글)
   const expandedComments = new Set(); // 코멘트 영역 펼침 (최신 → 전체 히스토리)
   const commentsCache = new Map();    // memberId → comment rows
@@ -33,16 +34,22 @@ const SptTab = (() => {
 
   // ─────────────── 초기화 ───────────────
   let _focusSyncBound = false;
+  const refreshSummaries = ViewData.createRefresh(loadSummariesData);
+  let hasRendered = false;
+  let displayLimit = 100;
+
+  function loadSummaries(force = true) {
+    return refreshSummaries(force);
+  }
 
   async function init() {
-    await loadTrainers();
     renderToolbar();
-    await loadSummaries();
+    await Promise.all([loadTrainers(), loadSummaries(false)]);
     setupFocusSync();
   }
 
   async function reload() {
-    await loadSummaries();
+    await loadSummaries(false);
   }
 
   // 상시 Realtime 제거 → "변경 시 + 화면 복귀 시"에만 동기화 (Disk IO 절감)
@@ -54,8 +61,8 @@ const SptTab = (() => {
     _focusSyncBound = true;
     const resync = debounce(async () => {
       if (document.visibilityState !== 'visible') return;
-      if (!document.getElementById('spt-list')) return;   // SPT 화면일 때만
-      await loadSummaries();
+      if (!document.getElementById('tab-spt')?.classList.contains('active')) return;
+      await loadSummaries(false);
       for (const mid of expandedComments) {
         const card = document.querySelector(`.spt-card[data-member-id="${CSS.escape(mid)}"]`);
         if (!card) continue;
@@ -69,61 +76,69 @@ const SptTab = (() => {
     window.addEventListener('focus', resync);
   }
 
-  async function loadTrainers() {
-    const { data, error } = await supabase
+  function loadTrainers() {
+    if (trainersReady) return Promise.resolve(true);
+    if (!trainersRead) trainersRead = loadTrainersData().catch(error => {
+      Toast.error('트레이너 목록 로드 실패: ' + error.message);
+      return false;
+    }).finally(() => { trainersRead = null; });
+    return trainersRead;
+  }
+
+  async function loadTrainersData() {
+    const { data, error } = await ViewData.read(() => supabase
       .from('trainers')
       .select('id, name, is_active, role')
       .eq('role', 'trainer')
       .eq('is_active', true)
-      .order('name');
+      .order('name'));
     if (error) {
       Toast.error('트레이너 목록 로드 실패: ' + error.message);
       activeTrainers = [];
-      return;
+      return false;
     }
     activeTrainers = data || [];
+    trainersReady = true;
+    return true;
   }
 
-  async function loadSummaries() {
+  async function loadSummariesData() {
     const listEl = document.getElementById('spt-list');
-    if (listEl) listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    if (listEl && !hasRendered) listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    try {
 
     // 1) spt_member_summary VIEW
-    const { data, error } = await supabase
+    const data = await ViewData.rows(() => supabase
       .from('spt_member_summary')
       .select('*')
-      .order('registered_at', { ascending: false });
+      .order('registered_at', { ascending: false }).order('member_id'));
+    const summaries = data || [];
 
-    if (error) {
-      Toast.error('SPT 회원 로드 실패: ' + error.message);
-      if (listEl) listEl.innerHTML = '<div class="empty-state">데이터를 불러올 수 없습니다.</div>';
-      return;
-    }
-    allSummaries = data || [];
-
-    const memberIds = allSummaries.map(s => s.member_id).filter(Boolean);
-    if (memberIds.length === 0) { renderList(); return; }
+    const memberIds = summaries.map(s => s.member_id).filter(Boolean);
+    if (memberIds.length === 0) { allSummaries = []; hasRendered = true; renderList(); return; }
 
     // 2) 병렬 fetch: 코멘트 전체 (각 회원 최신 1건 + 총 건수) + session_number 1~2 데이터
-    const [commentsRes, sessionsRes] = await Promise.all([
-      supabase
+    const chunks = [];
+    for (let i = 0; i < memberIds.length; i += 100) chunks.push(memberIds.slice(i, i + 100));
+    const [comments, sessions] = await Promise.all([
+      Promise.all(chunks.map(ids => ViewData.rows(() => supabase
         .from('spt_member_comments')
         .select('id, member_id, trainer_name, content, created_at, updated_at')
-        .in('member_id', memberIds)
+        .in('member_id', ids)
         .order('created_at', { ascending: false })
-        .limit(2000),
-      supabase
+        .order('id')))).then(parts => parts.flat()),
+      Promise.all(chunks.map(ids => ViewData.rows(() => supabase
         .from('spt_sessions')
         .select('member_id, session_number, status, scheduled_at, completed_at')
-        .in('member_id', memberIds)
-        .in('session_number', [1, 2])
+        .in('member_id', ids)
+        .in('session_number', [1, 2]).order('member_id').order('session_number')))).then(parts => parts.flat())
     ]);
 
     // 코멘트: 최신 1건 + 총 개수
     const latestByMember = new Map();
     const countByMember = new Map();
-    if (!commentsRes.error && commentsRes.data) {
-      commentsRes.data.forEach(c => {
+    if (comments) {
+      comments.forEach(c => {
         if (!latestByMember.has(c.member_id)) latestByMember.set(c.member_id, c);
         countByMember.set(c.member_id, (countByMember.get(c.member_id) || 0) + 1);
       });
@@ -132,21 +147,28 @@ const SptTab = (() => {
     // 세션 1/2
     const session1ByMember = new Map();
     const session2ByMember = new Map();
-    if (!sessionsRes.error && sessionsRes.data) {
-      sessionsRes.data.forEach(s => {
+    if (sessions) {
+      sessions.forEach(s => {
         if (s.session_number === 1) session1ByMember.set(s.member_id, s);
         else if (s.session_number === 2) session2ByMember.set(s.member_id, s);
       });
     }
 
-    allSummaries.forEach(s => {
+    summaries.forEach(s => {
       s._latest_comment = latestByMember.get(s.member_id) || null;
       s._comment_count = countByMember.get(s.member_id) || 0;
       s._session1 = session1ByMember.get(s.member_id) || null;
       s._session2 = session2ByMember.get(s.member_id) || null;
     });
 
+    allSummaries = summaries;
+    hasRendered = true;
     renderList();
+    } catch (error) {
+      Toast.error('SPT 회원 로드 실패: ' + error.message);
+      if (listEl && !hasRendered) listEl.innerHTML = '<div class="empty-state">데이터를 불러올 수 없습니다. 동기화 버튼으로 다시 시도해주세요.</div>';
+      return false;
+    }
   }
 
   // ─────────────── 진행상태 / 세션날짜 포맷 ───────────────
@@ -205,6 +227,7 @@ const SptTab = (() => {
 
     pane.querySelector('#spt-search').addEventListener('input', debounce(e => {
       filter.search = e.target.value.trim();
+      displayLimit = 100;
       renderList();
     }, 250));
 
@@ -219,7 +242,7 @@ const SptTab = (() => {
       btn.disabled = true;
       btn.textContent = '동기화 중...';
       try {
-        await loadSummaries();
+        if (await loadSummaries() === false) return;
         Toast.success('동기화 완료');
       } catch (err) {
         Toast.error('동기화 실패');
@@ -383,12 +406,15 @@ const SptTab = (() => {
       return;
     }
 
-    listEl.innerHTML = `<div class="spt-card-list">${renderListHeader()}${filtered.map(r => renderCard(r)).join('')}</div>`;
+    const visible = filtered.slice(0, displayLimit);
+    listEl.innerHTML = `<div class="spt-card-list">${renderListHeader()}${visible.map(r => renderCard(r)).join('')}</div>` +
+      (visible.length < filtered.length ? `<button class="btn btn-secondary" id="spt-more">더 보기 (${visible.length}/${filtered.length})</button>` : '');
+    listEl.querySelector('#spt-more')?.addEventListener('click', () => { displayLimit += 100; renderList(); });
     _attachColumnFilters(listEl);
     _updateClearFiltersButton(filtered.length, allSummaries.length);
 
     // 카드 바인딩
-    filtered.forEach(r => bindCard(r.member_id));
+    visible.forEach(r => bindCard(r.member_id));
   }
 
   function renderFilterRow() {
@@ -525,6 +551,7 @@ const SptTab = (() => {
 
   // ─────────────── 수정 모달 (4필드 + 1저장) ───────────────
   async function openEditModal(memberId) {
+    if (!trainersReady && await loadTrainers() === false) return;
     const summary = allSummaries.find(s => s.member_id === memberId);
     if (!summary) { Toast.error('회원 정보를 찾을 수 없습니다'); return; }
 
@@ -542,7 +569,9 @@ const SptTab = (() => {
     const masterNotes = s.master_notes || summary.master_notes || '';
     const currentTrainerId = summary.trainer_id || '';
 
-    const trainerOptions = activeTrainers.map(t =>
+    const choices = currentTrainerId && !activeTrainers.some(t => t.id === currentTrainerId)
+      ? [{id: currentTrainerId, name: summary.trainer_name || '(기존 담당자)'}, ...activeTrainers] : activeTrainers;
+    const trainerOptions = choices.map(t =>
       `<option value="${escHtml(t.id)}"${t.id === currentTrainerId ? ' selected' : ''}>${escHtml(t.name)}</option>`
     ).join('');
 
@@ -694,6 +723,7 @@ const SptTab = (() => {
 
   // ─────────────── 카드 body: 세션 + 설정 + 재배정 ───────────────
   async function renderCardBody(bodyEl, memberId) {
+    if (!trainersReady && await loadTrainers() === false) return;
     bodyEl.innerHTML = `<div class="loading-center"><div class="spinner"></div></div>`;
 
     // 병렬 fetch

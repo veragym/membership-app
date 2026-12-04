@@ -15,7 +15,7 @@ const membershipRows = [
 
 async function flush() { await new Promise(resolve => setImmediate(resolve)); }
 
-async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded = [] } = {}) {
+async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded = [], latency = 0, failure = false, now = [2026, 10, 2, 18, 13] } = {}) {
   const dom = new JSDOM('<!doctype html><div id="tab-stats"></div>', {
     url: 'https://membership.example.test/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
@@ -23,11 +23,12 @@ async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded =
   const { window } = dom;
   const ActualDate = window.Date;
   window.Date = class extends ActualDate {
-    constructor(...args) { super(...(args.length ? args : [2026, 10, 2, 18, 13])); }
-    static now() { return new ActualDate(2026, 10, 2, 18, 13).getTime(); }
+    constructor(...args) { super(...(args.length ? args : now)); }
+    static now() { return new ActualDate(...now).getTime(); }
   };
   window.localStorage.setItem('stats.fc_excluded_products', JSON.stringify(excluded));
   const queries = [], copied = [];
+  let active = 0, peak = 0;
   window.supabase = {
     from(table) {
       const spec = { table, selection: '', filters: [] };
@@ -36,9 +37,10 @@ async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded =
         gte(field, value) { spec.filters.push(['gte', field, value]); return this; },
         lte(field, value) { spec.filters.push(['lte', field, value]); return this; },
         eq(field, value) { spec.filters.push(['eq', field, value]); return this; },
-        not() { return this; }, order() { return this; },
+        not() { return this; }, order() { return this; }, range() { return this; },
         then(resolve, reject) {
           queries.push(spec);
+          peak = Math.max(peak, ++active);
           let rows = table === 'registrations' ? structuredClone(fcRows)
             : table === 'pt_registrations' ? structuredClone(ptRows) : [];
           if (spec.selection.includes('inquiry:inquiries!inner(')) rows = rows.filter(row => row.inquiry);
@@ -47,7 +49,9 @@ async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded =
             if (actual == null) return false;
             return op === 'gte' ? actual >= expected : op === 'lte' ? actual <= expected : actual === expected;
           }));
-          return Promise.resolve({ data: rows, error: null }).then(resolve, reject);
+          return new Promise(done => setTimeout(done, latency))
+            .then(() => ({ data: rows, error: (typeof failure === 'function' ? failure(spec) : failure && table === 'registrations') ? {message:'temporary offline'} : null }))
+            .finally(() => { active--; }).then(resolve, reject);
         },
       };
       return query;
@@ -57,13 +61,13 @@ async function renderStats(t, { fcRows = membershipRows, ptRows = [], excluded =
   Object.defineProperty(window.navigator, 'clipboard', { value: {
     async writeText(text) { copied.push(text); },
   } });
-  for (const file of ['js/utils.js', 'js/tabs/stats.js']) {
+  for (const file of ['js/utils.js', 'js/view-data.js', 'js/tabs/stats.js']) {
     vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), dom.getInternalVMContext(), { filename: file });
   }
   window.eval('StatsTab.init()');
-  for (let i = 0; i < 20 && !window.document.querySelector('#weeklyBreakdown table'); i++) await flush();
-  assert.ok(window.document.querySelector('#weeklyBreakdown table'), 'the revenue screen finishes loading');
-  return { window, doc: window.document, queries, copied };
+  for (let i = 0; i < 1000 && !window.document.querySelector(failure === true ? '#stats-content .empty-state' : '#weeklyBreakdown table'); i++) await new Promise(done=>setTimeout(done,1));
+  assert.ok(window.document.querySelector(failure === true ? '#stats-content .empty-state' : '#weeklyBreakdown table'), 'the revenue screen finishes loading');
+  return { window, doc: window.document, queries, copied, peak };
 }
 
 function cardRow(doc, label) {
@@ -133,10 +137,44 @@ test('copied revenue reports use the same corrected inquiry-date FC totals', asy
 test('all three membership aggregations filter their joined inquiry date at the server', async t => {
   const { queries, doc } = await renderStats(t);
   const revenueQueries = queries.filter(spec => spec.table === 'registrations' && spec.filters.length);
-  assert.ok(revenueQueries.length >= 7, 'cards, staff totals and weekly breakdown all query their periods');
+  assert.equal(revenueQueries.length, 3, 'cards, staff and weeks reuse the three period reads');
   for (const spec of revenueQueries) {
     assert.match(spec.selection, /inquiry:inquiries!inner\([^)]*inquiry_date/);
     assert.deepEqual(spec.filters.map(filter => filter[1]), ['inquiry.inquiry_date', 'inquiry.inquiry_date']);
   }
   assert.match(doc.querySelector('.stats-today-hint').textContent, /회원권.*문의일.*PT.*계약일/);
+});
+
+test('trend first load reuses periods with nine reads and at most four concurrent requests',async t=>{
+  const {queries,peak}=await renderStats(t,{latency:5});
+  assert.equal(queries.length,9);assert.equal(peak,4);
+});
+test('failed financial reads show a retryable error instead of zero revenue',async t=>{
+  const {doc}=await renderStats(t,{failure:true});
+  assert.match(doc.querySelector('#stats-content').textContent,/불러오지 못했습니다/);
+  assert.equal(doc.querySelector('.stats-total'),null);
+});
+test('month and year boundaries retain previous-period revenue without attributing it to today',async t=>{
+  const {doc}=await renderStats(t,{now:[2027,0,1,12],fcRows:[
+    {product:'6개월',sales_manager:'Test',total_payment:110000,inquiry:{inquiry_date:'2026-12-31',category:'신규'}},
+    {product:'6개월',sales_manager:'Test',total_payment:220000,inquiry:{inquiry_date:'2027-01-01',category:'재등록'}}
+  ]});
+  assert.equal(cardRow(doc,'FC 총 매출 (부가세 제외)'),'200,000원');
+  assert.equal(cardRow(doc,'FC 금일 매출'),'200,000원');
+  assert.equal(doc.querySelector('.stats-compare-row .stats-total').textContent,'100,000원');
+});
+test('staff-period failure retains prior totals and offers an inline retry for both FC and PT',async t=>{
+  let fail=false;
+  const {window,doc}=await renderStats(t,{failure:()=>fail,ptRows:[{contract_date:'2026-11-02',contract_amount:100000,category:'신규',contract_trainer:{name:'Test'}}]});
+  for(const card of ['fc','pt']){
+    fail=true;
+    const body=doc.querySelector(card==='fc'?'#staffBodyFc':'#staffBodyPt');
+    const previous=body.querySelector('table').textContent;
+    const year=doc.querySelector(`select[data-card="${card}"][data-field="year"]`);year.value='2024';year.dispatchEvent(new window.Event('change'));
+    await new Promise(r=>setTimeout(r,25));
+    assert.equal(body.querySelector('table')?.textContent,previous,'failure retains prior table');
+    assert.equal(body.querySelector('.spinner'),null);
+    const retry=body.querySelector('[data-load-retry]');assert.ok(retry,'inline retry is available');
+    fail=false;retry.click();await new Promise(r=>setTimeout(r,25));assert.equal(body.querySelector('[data-load-retry]'),null);
+  }
 });

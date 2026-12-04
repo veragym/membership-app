@@ -15,6 +15,7 @@ const InquiryTab = (() => {
   let displayLimit = PAGE_SIZE;
   let totalCount = 0;
   let isLoading = false;
+  let loadGeneration = 0;
   // v16: 미등록자 보기 — 시작/끝 날짜 사이 status='unregistered' 만 페이지네이션 없이 전체 표시
   let unregisteredMode = false;
 
@@ -131,10 +132,10 @@ const InquiryTab = (() => {
   }
 
   async function loadInquiries() {
-    if (isLoading) return;
+    const generation = ++loadGeneration;
     isLoading = true;
     const listEl = document.getElementById('inquiry-list');
-    listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    if (!allInquiries.length) listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
 
     const hasSearch = searchQuery.length > 0;
     const hasColumnFilter = ColumnFilter.activeCount('inquiry') > 0;
@@ -176,7 +177,7 @@ const InquiryTab = (() => {
     query = query.range(0, fetchLimit - 1);
 
     const { data, error, count } = await query;
-
+    if (generation !== loadGeneration) return;
     isLoading = false;
     if (error) {
       Toast.error('문의 로드 실패: ' + error.message);
@@ -186,6 +187,9 @@ const InquiryTab = (() => {
 
     // v7.1: 현재 페이지에 등장한 phone 의 "과거 문의" 까지 추가 로드 → 클라이언트 그룹핑 보장
     let merged = data || [];
+    allInquiries = merged;
+    totalCount = count || 0;
+    renderList(); // Current inquiries are useful before historical grouping finishes.
     const phonesOnPage = [...new Set(merged.filter(r => r.phone && r.phone.trim()).map(r => r.phone))];
     if (phonesOnPage.length > 0 && !hasColumnFilter) {
       // 컬럼 필터 활성 시엔 과거 이력 추가 로드 안 함 (이미 1000건 로드됨)
@@ -196,6 +200,7 @@ const InquiryTab = (() => {
         .order('inquiry_date', { ascending: false })
         .order('created_at', { ascending: false })
         .limit(300);
+      if (generation !== loadGeneration) return;
       if (pastData && pastData.length) {
         const seen = new Map(merged.map(r => [r.id, r]));
         pastData.forEach(r => { if (!seen.has(r.id)) seen.set(r.id, r); });

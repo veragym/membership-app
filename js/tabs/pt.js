@@ -7,25 +7,37 @@
 const PtTab = (() => {
   let allPtRegs = [];
   let trainers = [];
+  let trainersLoaded = false, trainersRead = null, ptRendered = false;
+  const refreshPt = ViewData.createRefresh(loadPtRegistrationsData);
   // v13: DOM 렌더 페이지네이션 — 846행 한 번에 그리면 버벅거림
   const PAGE_SIZE = 100;
   let displayLimit = PAGE_SIZE;
 
   async function init() {
-    await loadTrainers();
     renderToolbar();
-    await loadPtRegistrations();
+    const add = document.getElementById('btn-add-pt');
+    add.disabled = true;
+    try { await Promise.all([loadTrainers(), loadPtRegistrations()]); }
+    finally { add.disabled = false; } // Opening a form safely retries failed metadata.
   }
 
-  async function loadTrainers() {
+  function loadTrainers() {
+    if (trainersLoaded) return Promise.resolve(true);
+    if (!trainersRead) trainersRead = loadTrainersData().finally(() => { trainersRead = null; });
+    return trainersRead;
+  }
+  async function loadTrainersData() {
     // v10: role='admin' (admin/veragym 로그인 계정)은 매출담당 드롭다운에서 제외
     // is_active도 로드 — 신규 등록은 활성자만, 수정 모드는 기존 선택된 비활성자 유지용
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('trainers')
       .select('id, name, is_active')
       .neq('role', 'admin')
       .order('name');
+    if (error) { Toast.error('트레이너 목록 로드 실패: ' + error.message); return false; }
     trainers = data || [];
+    trainersLoaded = true;
+    return true;
   }
 
   function renderToolbar() {
@@ -140,25 +152,29 @@ const PtTab = (() => {
     }
   }
 
-  async function loadPtRegistrations() {
+  function loadPtRegistrations() { return refreshPt(true); }
+  async function loadPtRegistrationsData() {
     const listEl = document.getElementById('pt-list');
-    listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    if (!ptRendered) listEl.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
 
-    const { data, error } = await supabase
+    try {
+    const data = await ViewData.rows(() => supabase
       .from('pt_registrations')
       .select('*, contract_trainer:trainers!pt_registrations_contract_trainer_id_fkey(name), assigned_trainer:trainers!pt_registrations_assigned_trainer_id_fkey(name)')
       .order('contract_date', { ascending: false, nullsFirst: false })
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      Toast.error('PT등록 로드 실패: ' + error.message);
-      listEl.innerHTML = '<div class="empty-state">데이터를 불러올 수 없습니다.</div>';
-      return;
-    }
-
-    allPtRegs = data || [];
+      .order('created_at', { ascending: false }).order('id'));
+    allPtRegs = data;
+    ptRendered = true;
     renderList('');
     renderSyncBadge();
+    } catch (error) {
+      Toast.error('PT등록 로드 실패: ' + error.message);
+      if (!ptRendered) {
+        listEl.innerHTML = '<div class="empty-state">데이터를 불러올 수 없습니다. <button class="btn btn-secondary">다시 시도</button></div>';
+        listEl.querySelector('button').addEventListener('click', loadPtRegistrations);
+      }
+      return false;
+    }
   }
 
   function renderSyncBadge() {
@@ -324,7 +340,7 @@ const PtTab = (() => {
   // 회수 추가 + 단가 변경 + 트레이너 변경을 한 트랜잭션으로 처리
   // pt_upgrade RPC 가 pt_registrations / pt_products / payment_records / pt_upgrade_history 4개 테이블 갱신
   async function openPtUpgradeForm(rec) {
-    if (trainers.length === 0) await loadTrainers();
+    if (!trainersLoaded && await loadTrainers() === false) return;
 
     const phoneTail = rec.phone ? String(rec.phone).replace(/\D/g, '').slice(-4) : '';
     const nameHasTail = /\d{4}$/.test(rec.name || '');
@@ -630,9 +646,7 @@ const PtTab = (() => {
     const isEdit = !!editRecord;
 
     // 외부 탭에서 호출되어 init()이 실행되지 않았을 경우 trainers 목록 먼저 로드
-    if (trainers.length === 0) {
-      await loadTrainers();
-    }
+    if (!trainersLoaded && await loadTrainers() === false) return;
 
     // 수정 모드 초기값 (숫자 필드는 빈 값 허용)
     const initCount = isEdit ? (editRecord.pt_count ?? '') : '';

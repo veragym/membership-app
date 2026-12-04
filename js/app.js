@@ -44,7 +44,7 @@ const App = (() => {
     // 로그아웃 버튼
     document.getElementById('btn-logout').addEventListener('click', async () => {
       await Auth.logout();
-      showLogin();
+      location.reload(); // Drop all memory-only tab state before another user signs in.
     });
   }
 

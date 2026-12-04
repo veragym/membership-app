@@ -16,6 +16,26 @@ const StatsTab = (() => {
   let activeSubTab = 'trend';
   let allProducts = [];
   let excludedProducts = new Set();
+  let renderGeneration = 0, fcGeneration = 0, ptGeneration = 0;
+  let periodReads = [];
+
+  // Reuse complete period rows within one screen refresh; never persist financial data.
+  function revenueRows(table, fromDate, toDate) {
+    const field = table === 'registrations' ? 'inquiry.inquiry_date' : 'contract_date';
+    const valueOf = row => table === 'registrations' ? row.inquiry?.inquiry_date : row.contract_date;
+    let cached = periodReads.find(r => r.table === table && r.from <= fromDate && r.to >= toDate);
+    if (!cached) {
+      const selection = table === 'registrations'
+        ? 'id, product, total_payment, sales_manager, inquiry:inquiries!inner(category, inquiry_date)'
+        : 'id, contract_date, contract_amount, category, contract_trainer:trainers!pt_registrations_contract_trainer_id_fkey(name)';
+      const promise = ViewData.rows(() => supabase.from(table).select(selection)
+        .gte(field, fromDate).lte(field, toDate).order('id'));
+      cached = { table, from: fromDate, to: toDate, promise };
+      periodReads.push(cached);
+      promise.catch(() => { periodReads = periodReads.filter(r => r !== cached); });
+    }
+    return cached.promise.then(rows => rows.filter(r => valueOf(r) >= fromDate && valueOf(r) <= toDate));
+  }
 
   // 우측 패널 — 회원권/PT 각각 독립된 기간 상태 (월/분기/반기/연간)
   const _defaultPeriod = () => {
@@ -63,14 +83,22 @@ const StatsTab = (() => {
   }
 
   async function loadSubTab(tab) {
+    const generation = ++renderGeneration;
+    periodReads = [];
     const c = document.getElementById('stats-content');
     c.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
-    if (tab === 'trend') await renderTrend(c);
-    else await renderRevenueCompare(c);
+    try {
+      if (tab === 'trend') await renderTrend(c, generation);
+      else await renderRevenueCompare(c, generation);
+    } catch (error) {
+      if (generation !== renderGeneration) return;
+      c.innerHTML = '<div class="empty-state">통계를 불러오지 못했습니다. 다시 시도해주세요.</div>';
+      Toast.error('통계 조회 실패: ' + error.message);
+    }
   }
 
   // ───────── [매출 추이] ─────────
-  async function renderTrend(container) {
+  async function renderTrend(container, generation) {
     const today = new Date();
     const y = today.getFullYear(), m = today.getMonth() + 1, d = today.getDate();
     const monthStart = isoDate(new Date(y, m - 1, 1));
@@ -78,25 +106,28 @@ const StatsTab = (() => {
     const lastMonth  = { y: m === 1 ? y - 1 : y, m: m === 1 ? 12 : m - 1 };
     const lastYear   = { y: y - 1, m };
 
-    // 당월/전월/전년 누적
-    const current = await fetchRevenue(monthStart, isoDate(today));
-    const lastM   = await fetchRevenue(isoDate(new Date(lastMonth.y, lastMonth.m - 1, 1)), isoDate(new Date(lastMonth.y, lastMonth.m, 0)));
-    const lastY   = await fetchRevenue(isoDate(new Date(lastYear.y, lastYear.m - 1, 1)), isoDate(new Date(lastYear.y, lastYear.m, 0)));
-
-    // v3: 주차 계산 (openMonthlyTargetModal v8 규칙과 일치)
     const weekInfo = computeWeekInfo(today);
-    const targets = await fetchTargets(weekInfo.weekStartISO);
+    // Prime full months once. The four-slot reader prevents a parallel request burst.
+    const currentStart = weekInfo.weekStartISO < monthStart ? weekInfo.weekStartISO : monthStart;
+    await Promise.all([
+      ...['registrations', 'pt_registrations'].map(table => revenueRows(table, currentStart, monthEnd)),
+      ...['registrations', 'pt_registrations'].map(table => revenueRows(table,
+        isoDate(new Date(lastMonth.y, lastMonth.m - 1, 1)), isoDate(new Date(lastMonth.y, lastMonth.m, 0)))),
+      ...['registrations', 'pt_registrations'].map(table => revenueRows(table,
+        isoDate(new Date(lastYear.y, lastYear.m - 1, 1)), isoDate(new Date(lastYear.y, lastYear.m, 0))))
+    ]);
+    const [current, lastM, lastY, targets, weekRev, todayRev] = await Promise.all([
+      fetchRevenue(monthStart, isoDate(today)),
+      fetchRevenue(isoDate(new Date(lastMonth.y, lastMonth.m - 1, 1)), isoDate(new Date(lastMonth.y, lastMonth.m, 0))),
+      fetchRevenue(isoDate(new Date(lastYear.y, lastYear.m - 1, 1)), isoDate(new Date(lastYear.y, lastYear.m, 0))),
+      fetchTargets(weekInfo.weekStartISO),
+      fetchRevenue(weekInfo.weekStartISO, isoDate(today)),
+      fetchRevenue(isoDate(today), isoDate(today)),
+      allProducts.length ? Promise.resolve() : loadProducts()
+    ]);
+    if (generation !== renderGeneration) return;
     const fcTarget = targets.FC ?? 0;
     const ptTarget = targets.PT ?? 0;
-
-    // v3: 주차 매출 (주 시작 ~ 오늘, 오늘까지 누적). 남은 매출 계산은 주차 기준.
-    const weekRev = await fetchRevenue(weekInfo.weekStartISO, isoDate(today));
-
-    // 금일 매출
-    const todayRev = await fetchRevenue(isoDate(today), isoDate(today));
-
-    // 상품 목록 (제외 필터용)
-    if (allProducts.length === 0) await loadProducts();
 
     container.innerHTML = `
       <div class="stats-filter-panel">
@@ -178,8 +209,8 @@ const StatsTab = (() => {
 
     // 우측 스태프 카드 — 회원권/PT 각각 독립 이벤트
     bindPeriodControls(container);
-    loadFcData(container);
-    loadPtData(container);
+    loadFcData(container).catch(error => Toast.error(error.message));
+    loadPtData(container).catch(error => Toast.error(error.message));
 
     // 당월 주별 매출 (하단 전체 폭)
     loadWeeklyBreakdown(container, y, m, today);
@@ -256,7 +287,8 @@ const StatsTab = (() => {
 
   function bindPeriodControls(container) {
     const getPeriod = card => card === 'fc' ? fcPeriod : ptPeriod;
-    const reload    = (container, card) => card === 'fc' ? loadFcData(container) : loadPtData(container);
+    const reload = (container, card) => (card === 'fc' ? loadFcData(container) : loadPtData(container))
+      .catch(error => Toast.error('통계 조회 실패: ' + error.message));
 
     container.querySelectorAll('.stats-staff-tab[data-period-type]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -334,15 +366,41 @@ const StatsTab = (() => {
       </table>`;
   }
 
+  function staffLoading(body) {
+    body.querySelector('[data-load-status]')?.remove();
+    const previous = body.innerHTML;
+    if (!body.querySelector('table')) body.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    return previous;
+  }
+
+  function staffFailure(body, previous, retry) {
+    body.innerHTML = previous;
+    const status = document.createElement('div');
+    status.dataset.loadStatus = 'error';
+    status.textContent = '선택한 기간 조회에 실패했습니다. 이전 결과를 표시합니다. ';
+    const button = document.createElement('button');
+    button.className = 'btn btn-secondary';
+    button.dataset.loadRetry = '';
+    button.textContent = '다시 시도';
+    button.addEventListener('click', retry);
+    status.appendChild(button);
+    body.appendChild(status);
+  }
+
   async function loadFcData(container) {
+    const generation = ++fcGeneration;
     const body = container.querySelector('#staffBodyFc');
     if (!body) return;
-    body.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    const previous = staffLoading(body);
     const { fromDate, toDate } = computePeriodRange(fcPeriod);
 
-    const { data } = await supabase.from('registrations')
-      .select('sales_manager, total_payment, product, inquiry:inquiries!inner(category, inquiry_date)')
-      .gte('inquiry.inquiry_date', fromDate).lte('inquiry.inquiry_date', toDate);
+    let data;
+    try { data = await revenueRows('registrations', fromDate, toDate); }
+    catch (error) {
+      if (generation === fcGeneration && body.isConnected) staffFailure(body, previous, () => loadFcData(container));
+      return;
+    }
+    if (generation !== fcGeneration || !body.isConnected) return;
     const rows = (data||[]).filter(r => !excludedProducts.has(r.product));
     const grouped = {};
     rows.forEach(r => {
@@ -367,14 +425,19 @@ const StatsTab = (() => {
   }
 
   async function loadPtData(container) {
+    const generation = ++ptGeneration;
     const body = container.querySelector('#staffBodyPt');
     if (!body) return;
-    body.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
+    const previous = staffLoading(body);
     const { fromDate, toDate } = computePeriodRange(ptPeriod);
 
-    const { data } = await supabase.from('pt_registrations')
-      .select('contract_amount, category, contract_trainer:trainers!pt_registrations_contract_trainer_id_fkey(name)')
-      .gte('contract_date', fromDate).lte('contract_date', toDate);
+    let data;
+    try { data = await revenueRows('pt_registrations', fromDate, toDate); }
+    catch (error) {
+      if (generation === ptGeneration && body.isConnected) staffFailure(body, previous, () => loadPtData(container));
+      return;
+    }
+    if (generation !== ptGeneration || !body.isConnected) return;
     const grouped = {};
     (data||[]).forEach(r => {
       const name = r.contract_trainer?.name || '(미지정)';
@@ -523,9 +586,10 @@ const StatsTab = (() => {
 
   async function fetchRevenue(fromDate, toDate) {
     // v5: 제외 상품 필터는 클라이언트에서 적용 (한글 값 PostgREST in 필터 파싱 이슈 회피)
-    const { data: fcData } = await supabase.from('registrations')
-      .select('product, total_payment, inquiry:inquiries!inner(category, inquiry_date)')
-      .gte('inquiry.inquiry_date', fromDate).lte('inquiry.inquiry_date', toDate);
+    const [fcData, ptData] = await Promise.all([
+      revenueRows('registrations', fromDate, toDate),
+      revenueRows('pt_registrations', fromDate, toDate)
+    ]);
     const fcFiltered = (fcData || []).filter(r => !excludedProducts.has(r.product));
     const fc = Math.round(fcFiltered.reduce((s, r) => s + (r.total_payment || 0), 0) / 1.1);
     const fcNew = Math.round(fcFiltered
@@ -535,9 +599,6 @@ const StatsTab = (() => {
       .filter(r => r.inquiry?.category === '재등록')
       .reduce((s, r) => s + (r.total_payment || 0), 0) / 1.1);
 
-    const { data: ptData } = await supabase.from('pt_registrations')
-      .select('contract_amount, category')
-      .gte('contract_date', fromDate).lte('contract_date', toDate);
     const pt = (ptData || []).reduce((s, r) => s + (r.contract_amount || 0), 0);
     const ptNew = (ptData || []).filter(r => r.category === '신규').reduce((s, r) => s + (r.contract_amount || 0), 0);
     const ptRenew = (ptData || []).filter(r => r.category === '재등록').reduce((s, r) => s + (r.contract_amount || 0), 0);
@@ -565,14 +626,11 @@ const StatsTab = (() => {
       // 매출: 당월 1회 조회 후 주별 버킷 (fetchRevenue 와 동일 계산: FC ÷1.1, 제외상품 필터)
       const monthStart  = isoDate(new Date(year, month - 1, 1));
       const monthEndISO = isoDate(lastDay);
-      const [{ data: fcData, error: fcErr }, { data: ptData, error: ptErr }] = await Promise.all([
-        supabase.from('registrations').select('product, total_payment, inquiry:inquiries!inner(category, inquiry_date)')
-          .gte('inquiry.inquiry_date', monthStart).lte('inquiry.inquiry_date', monthEndISO),
-        supabase.from('pt_registrations').select('contract_amount, contract_date, category')
-          .gte('contract_date', monthStart).lte('contract_date', monthEndISO),
+      const [fcData, ptData] = await Promise.all([
+        revenueRows('registrations', monthStart, monthEndISO),
+        revenueRows('pt_registrations', monthStart, monthEndISO),
       ]);
-      if (fcErr) throw fcErr;
-      if (ptErr) throw ptErr;
+      if (!el.isConnected) return;
 
       const bucketOf = (dateStr) => { // YYYY-MM-DD 문자열 비교로 주 index
         let idx = 0;
@@ -666,13 +724,13 @@ const StatsTab = (() => {
   async function loadProducts() {
     // 우선 설정(dropdown_options.회원권상품)에서 상품 목록을 가져온다.
     // 실제 매출에 사용된 상품도 합쳐서, 설정에서 삭제된 과거 상품도 필터 칩에 남게 한다.
-    const [{ data: dropData }, { data: regData }] = await Promise.all([
-      supabase.from('dropdown_options')
+    const [dropData, regData] = await Promise.all([
+      ViewData.rows(() => supabase.from('dropdown_options')
         .select('value, sort_order')
         .eq('category', '회원권상품')
         .eq('is_active', true)
-        .order('sort_order', { ascending: true }),
-      supabase.from('registrations').select('product').not('product', 'is', null)
+        .order('sort_order', { ascending: true }).order('id')),
+      ViewData.rows(() => supabase.from('registrations').select('product').not('product', 'is', null).order('id'))
     ]);
     const fromSettings = (dropData || []).map(r => r.value);
     const fromRegs = (regData || []).map(r => r.product);
@@ -685,7 +743,8 @@ const StatsTab = (() => {
   }
 
   async function fetchTargets(weekStart) {
-    const { data } = await supabase.from('revenue_targets').select('target_type, target_amount').eq('target_week', weekStart);
+    const { data, error } = await ViewData.read(() => supabase.from('revenue_targets').select('target_type, target_amount').eq('target_week', weekStart));
+    if (error) throw error;
     const out = {};
     (data || []).forEach(r => { out[r.target_type] = r.target_amount; });
     return out;
@@ -791,7 +850,7 @@ const StatsTab = (() => {
   }
 
   // ───────── [기간별 비교] — 회원권 매출 전용 ─────────
-  async function renderRevenueCompare(container) {
+  async function renderRevenueCompare(container, generation) {
     container.innerHTML = '<div class="loading-center"><div class="spinner"></div></div>';
 
     const now = new Date();
@@ -861,6 +920,7 @@ const StatsTab = (() => {
     const [curRows, prevRows] = compareState.mode === 'month'
       ? await Promise.all([fetchInquiryRows(curFrom, curTo), fetchInquiryRows(prevFrom, prevTo)])
       : [await fetchInquiryRows(curFrom, curTo), []];
+    if (generation !== renderGeneration) return;
 
     const net = r => Math.round((r.total_payment || 0) / 1.1);
     const getRegistration = row => Array.isArray(row.registration) ? row.registration[0] : row.registration;
