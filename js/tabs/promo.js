@@ -1,6 +1,6 @@
 /**
- * 업무/홍보/센터 관리 탭
- * 하위 4개: 업무관리 / 홍보관리 / 센터관리 / 메뉴얼생성
+ * 업무/센터 관리 탭
+ * 하위 4개: 업무관리 / 업무계획 / 센터관리 / 메뉴얼생성
  *
  * 업무관리:
  *   - 좌 2/5: 일정표 (오늘/내일 2일 · 30분 · staff_schedules)
@@ -39,7 +39,6 @@ const PromoTab = (() => {
       <div class="stats-subtab-bar">
         <button class="stats-subtab ${activeSubTab === 'ops' ? 'active' : ''}" data-tab="ops">업무관리</button>
         <button class="stats-subtab ${activeSubTab === 'plan' ? 'active' : ''}" data-tab="plan">업무계획</button>
-        <button class="stats-subtab ${activeSubTab === 'promo' ? 'active' : ''}" data-tab="promo">홍보관리</button>
         <button class="stats-subtab ${activeSubTab === 'center' ? 'active' : ''}" data-tab="center">센터관리</button>
         <button class="stats-subtab ${activeSubTab === 'manual' ? 'active' : ''}" data-tab="manual">메뉴얼생성</button>
       </div>
@@ -58,7 +57,6 @@ const PromoTab = (() => {
     const c = document.getElementById('promo-content');
     if (tab === 'ops') renderOps(c);
     else if (tab === 'plan') renderPlan(c);
-    else if (tab === 'promo') renderPromo(c);
     else if (tab === 'center') renderCenter(c);
     else if (tab === 'manual') renderManual(c);
   }
@@ -1504,32 +1502,6 @@ const PromoTab = (() => {
     if (box) { box.style.display = 'none'; box.innerHTML = ''; }
   }
 
-  // ───────── 홍보관리 (세로 섹션 스택) ─────────
-  // v13: [캠페인/플레이스] 서브탭 제거, 각 섹션 세로로 전체폭 나열.
-  function renderPromo(container) {
-    container.innerHTML = `
-      <div class="promo-stack">
-        <section class="promo-section" id="promo-sec-place"></section>
-        <section class="promo-section" id="promo-sec-competitors"></section>
-        <section class="promo-section promo-section-placeholder">
-          <div class="promo-placeholder-body">앞으로 구축할 홍보관리 내용</div>
-        </section>
-      </div>
-    `;
-    const placeHost = container.querySelector('#promo-sec-place');
-    if (typeof PromoPlaceTab !== 'undefined' && PromoPlaceTab.render) {
-      PromoPlaceTab.render(placeHost);
-    } else {
-      placeHost.innerHTML = `<div class="ops-placeholder">플레이스 모듈 로드 실패 — 새로고침 후 재시도</div>`;
-    }
-
-    const cmpHost = container.querySelector('#promo-sec-competitors');
-    if (typeof PromoCompetitorsTab !== 'undefined' && PromoCompetitorsTab.render) {
-      PromoCompetitorsTab.render(cmpHost);
-    } else {
-      cmpHost.innerHTML = `<div class="ops-placeholder">경쟁사 분석 모듈 로드 실패 — 새로고침 후 재시도</div>`;
-    }
-  }
   function renderCenter(container) { container.innerHTML = `<div class="ops-placeholder">센터관리 — 준비 중</div>`; }
   function renderManual(container) { container.innerHTML = `<div class="ops-placeholder">메뉴얼생성 — 준비 중</div>`; }
 
